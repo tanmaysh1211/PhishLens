@@ -37,16 +37,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # API coordinates
-# if os.path.exists("/.dockerenv"):
-#     API_BASE = "http://backend:8000/api/v1"
-# else:
-#     API_BASE = "http://localhost:8000/api/v1"
-
-# API coordinates
-API_BASE = os.getenv(
-    "API_BASE_URL",
-    "http://localhost:8000/api/v1"
-)
+if os.path.exists("/.dockerenv"):
+    API_BASE = "http://backend:8000/api/v1"
+else:
+    API_BASE = "http://localhost:8000/api/v1"
 
 # Initialize Session State
 if "api_url" not in st.session_state:
@@ -147,125 +141,71 @@ if nav == "🔍 Threat Scan Center":
         res = st.session_state.last_result
         st.divider()
 
-        # Composite Risk Header
-        verdict = res["prediction_label"]
-        risk_score = res["risk_score"]
-        
-        # Color schemes based on threat level
-        if "high" in verdict.lower() or risk_score >= 70:
-            v_color, v_bg = "#ef4444", "#fef2f2"
-        elif "suspect" in verdict.lower() or risk_score >= 40:
-            v_color, v_bg = "#f59e0b", "#fffbeb"
-        else:
-            v_color, v_bg = "#22c55e", "#f0fdf4"
-
-        st.markdown(
-            f"<div style='background-color:{v_bg}; border: 1px solid {v_color}; padding:20px; border-radius:8px; margin-bottom: 20px;'>"
-            f"<span style='color:{v_color}; font-size:1.6rem; font-weight:800;'>{verdict}</span>"
-            f"<span style='float:right; font-size:1.6rem; font-weight:800; color:{v_color};'>Risk Score: {risk_score}%</span>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
+        # Composite Risk Header. Render user-controlled values as text, never HTML.
+        verdict = str(res.get("prediction_label", "Unknown"))
+        risk_score = float(res.get("risk_score", 0))
+        st.metric("Composite heuristic risk index", f"{risk_score:.1f}/100", delta=verdict)
 
         col1, col2 = st.columns([1, 1])
-
-        # ── COLUMN 1: Rule Engine & Parser Indicators ──
         with col1:
             st.subheader("🛡️ Rule-based Indicators")
             if res.get("rules_triggered"):
                 for rule in res["rules_triggered"]:
-                    sev = rule["severity"]
-                    # Map styles
-                    if sev.lower() == "critical":
-                        s_class = "finding-danger"
-                    elif sev.lower() == "high":
-                        s_class = "finding-danger"
-                    elif sev.lower() == "medium":
-                        s_class = "finding-warning"
-                    else:
-                        s_class = "finding-safe"
-                    
-                    st.markdown(
-                        f"<div class='finding-item {s_class}'>"
-                        f"<b>[{sev.upper()}] {rule['rule_name']}</b><br/>"
-                        f"{rule['reason']}"
-                        f"</div>",
-                        unsafe_allow_html=True
-                    )
+                    st.markdown(f"**[{str(rule['severity']).upper()}] {rule['rule_name']}**")
+                    st.write(rule["reason"])
             else:
-                st.markdown("<div class='finding-item finding-safe'>✔ No heuristics rules triggered in body text</div>", unsafe_allow_html=True)
+                st.success("No heuristic rules triggered.")
 
             st.subheader("🌐 URL Intelligence Scan")
             if res.get("url_findings"):
-                for url in res["url_findings"]:
-                    u_class = "finding-danger" if url["is_suspicious"] else "finding-safe"
-                    status_text = "SUSPICIOUS" if url["is_suspicious"] else "SAFE"
-                    st.markdown(
-                        f"<div class='finding-item {u_class}'>"
-                        f"<b>URL:</b> <code>{url['url']}</code> ({status_text})<br/>"
-                        f"<b>Entropy:</b> {url['entropy']} &nbsp;|&nbsp; <b>Flags:</b> {', '.join(url['flags']) or 'None'}"
-                        f"</div>",
-                        unsafe_allow_html=True
-                    )
+                for finding in res["url_findings"]:
+                    st.write({
+                        "url": finding.get("url"),
+                        "status": "SUSPICIOUS INDICATOR" if finding.get("is_suspicious") else "No heuristic flag",
+                        "entropy": finding.get("entropy"),
+                        "flags": finding.get("flags", [])
+                    })
             else:
-                st.markdown("<div class='finding-item finding-safe'>✔ No URLs detected in message body</div>", unsafe_allow_html=True)
+                st.info("No URLs detected in the message body.")
 
-        # ── COLUMN 2: GenAI security report and explainability ──
         with col2:
             st.subheader("🤖 GenAI Security Analyst Report")
             report = res.get("llm_report")
             if report:
-                st.markdown(f"**Threat Classification:** <span class='threat-tag' style='color:#ef4444;'>{report['threat_type']}</span> (Severity: **{report['severity']}**)", unsafe_allow_html=True)
-                
+                st.write("**Threat classification:**", report.get("threat_type", "Unknown"))
+                st.write("**Severity:**", report.get("severity", "Unknown"))
                 st.markdown("**Executive Summary:**")
-                st.info(report["executive_summary"])
-
+                st.info(report.get("executive_summary", ""))
                 st.markdown("**Technical Assessment:**")
-                st.write(report["summary"])
-
+                st.write(report.get("summary", ""))
                 st.markdown("**Threat Indicators:**")
-                for ind in report.get("indicators", []):
-                    st.markdown(f"- 🚩 `{ind}`")
-
-                st.markdown("**Remediation Playbook:**")
-                st.warning(report["recommendations"])
+                for indicator in report.get("indicators", []):
+                    st.write(f"- {indicator}")
+                st.markdown("**Recommendations:**")
+                st.warning(report.get("recommendations", ""))
             else:
-                st.warning("No GenAI Report generated for this analysis.")
+                st.warning("No GenAI report generated for this analysis.")
 
         st.divider()
-
-        # Token explainability visualization
-        st.subheader("🔬 Token-Level Gradient Attributions")
-        st.caption("These keywords influenced the deep learning classification model's prediction decision. Darker background = higher suspicious attribution.")
-        
-        # DistilBERT word attribution chips
-        highlight_words = ["urgent", "immediately", "verify", "password", "login", "free", "cash", "suspended", "security", "alert", "update", "account", "prize", "winner"]
-        words = res["text"].split()
-        chips_html = ""
-        for w in words[:40]:  # limit to first 40 words for visual neatness
-            clean_w = w.lower().strip(".,:;!?()\"'")
-            if clean_w in highlight_words and "high" in verdict.lower():
-                bg = "rgba(239, 68, 68, 0.4)" # transparent red
-                border = "1px solid #ef4444"
-                chips_html += f"<span class='token-chip' style='background:{bg}; border:{border}; color:#991b1b;'>{w}</span>"
-            else:
-                bg = "#f1f5f9"
-                border = "1px solid #cbd5e1"
-                chips_html += f"<span class='token-chip' style='background:{bg}; border:{border}; color:#475569;'>{w}</span>"
-        
-        st.markdown(f"<div style='background-color:#f8fafc; border: 1px solid #e2e8f0; padding:15px; border-radius:6px;'>{chips_html}</div>", unsafe_allow_html=True)
-        st.caption("Metadata: Analysis run on " + res["model_version"] + f" | Latency: {res['processing_time']:.3f}s")
+        st.subheader("🔬 Token-Level Gradient Attribution Proxy")
+        st.caption("Scores are gradient-times-input attribution approximations, not Integrated Gradients or proof of causality. Positive scores support the phishing class; negative scores oppose it.")
+        attributions = res.get("token_attributions", [])
+        if attributions:
+            st.dataframe(attributions, use_container_width=True, hide_index=True)
+        else:
+            st.info("No token attribution data was returned.")
+        st.caption(f"Model: {res.get('model_version', 'unknown')} | Latency: {float(res.get('processing_time', 0)):.3f}s")
 
 
 # ── NAVIGATION: DASHBOARD ANALYTICS ───────────────────────────────────────────
 elif nav == "📊 Dashboard Analytics":
     st.title("📊 Model Metrics & Benchmark Analytics")
-    st.markdown("Performance results and benchmark comparison charts for SVM, Random Forest, XGBoost, and DistilBERT.")
+    st.markdown("Performance results and benchmark comparison charts for " "Logistic Regression, SVM, Random Forest, XGBoost, and DistilBERT.")
     st.divider()
 
     # 1. Model Benchmark Reports
     st.subheader("🏆 Trained Models Comparison")
-    st.markdown("Below is the evaluation report of trained classifiers tested against validation datasets:")
+    st.markdown("Comparison of validation and test performance across five trained classifiers.")
     if os.path.exists("experiments/benchmark_report.csv"):
         df_bench = pd.read_csv("experiments/benchmark_report.csv")
         st.dataframe(df_bench, hide_index=True)
