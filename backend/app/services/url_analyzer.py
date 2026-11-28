@@ -1,145 +1,233 @@
 import re
 import math
+import ipaddress
 from urllib.parse import urlparse
+from typing import Dict, Any
 import idna
-from typing import Dict, List, Any
 
-# Target brands to test for typosquatting / brand impersonation
 POPULAR_BRANDS = [
     "paypal", "google", "apple", "microsoft", "amazon", "netflix",
-    "facebook", "bankofamerica", "chase", "wellsfargo", "yahoo",
-    "linkedin", "instagram", "github", "twitter"
+    "facebook", "chase", "wellsfargo", "yahoo", "linkedin",
+    "instagram", "github", "twitter"
 ]
 
 SUSPICIOUS_TLDS = {
-    "zip", "mov", "click", "link", "xyz", "top", "info", "gq", "tk", "ml",
-    "cf", "ga", "work", "date", "download", "bid", "country", "stream", "loan"
+    "zip", "mov", "click", "link", "xyz", "top",
+    "gq", "tk", "ml", "cf", "ga"
 }
 
 SHORTENERS = {
-    "bit.ly", "tinyurl.com", "t.co", "ow.ly", "is.gd", "buff.ly", "adf.ly",
-    "rebrand.ly", "goo.gl", "bit.do", "mcaf.ee", "su.pr"
+    "bit.ly", "tinyurl.com", "t.co", "ow.ly", "is.gd",
+    "buff.ly", "adf.ly", "rebrand.ly", "goo.gl",
+    "bit.do", "mcaf.ee", "su.pr"
 }
 
 class URLAnalyzer:
-    @staticmethod
-    def calculate_entropy(domain: str) -> float:
-        """Calculates Shannon entropy of the domain name to detect random DGA domains."""
-        if not domain:
-            return 0.0
-        # Count letter frequencies
-        frequencies = {}
-        for char in domain:
-            frequencies[char] = frequencies.get(char, 0) + 1
-        
-        # Calculate entropy
-        entropy = 0.0
-        for count in frequencies.values():
-            p = count / len(domain)
-            entropy -= p * math.log2(p)
-        return float(round(entropy, 3))
+    # Weak signals alone do not automatically make a URL suspicious.
+    WEAK_FLAGS = {
+        "Insecure HTTP protocol",
+        "Suspicious TLD",
+        "Unusually long URL",
+    }
 
     @staticmethod
-    def LevenshteinDistance(s1: str, s2: str) -> int:
-        """Calculates edit distance between two strings."""
-        if len(s1) > len(s2):
-            s1, s2 = s2, s1
-        distances = range(len(s1) + 1)
-        for i2, c2 in enumerate(s2):
-            distances_ = [i2+1]
-            for i1, c1 in enumerate(s1):
-                if c1 == c2:
-                    distances_.append(distances[i1])
-                else:
-                    distances_.append(1 + min((distances[i1], distances[i1 + 1], distances_[-1])))
-            distances = distances_
-        return distances[-1]
+    def calculate_entropy(value: str) -> float:
+        if not value:
+            return 0.0
+
+        length = len(value)
+
+        entropy = -sum(
+            (value.count(char) / length)
+            * math.log2(value.count(char) / length)
+            for char in set(value)
+        )
+
+        return round(entropy, 3)
+
+    @staticmethod
+    def levenshtein_distance(a: str, b: str) -> int:
+        if len(a) < len(b):
+            a, b = b, a
+
+        previous = list(range(len(b) + 1))
+
+        for i, char_a in enumerate(a, 1):
+            current = [i]
+
+            for j, char_b in enumerate(b, 1):
+                insertion = current[-1] + 1
+                deletion = previous[j] + 1
+                substitution = previous[j - 1] + (
+                    char_a != char_b
+                )
+
+                current.append(
+                    min(insertion, deletion, substitution)
+                )
+
+            previous = current
+
+        return previous[-1]
+
+    # Preserve compatibility with existing callers.
+    LevenshteinDistance = levenshtein_distance
+
+    @staticmethod
+    def _is_brand_impersonation(labels):
+        flags = []
+
+        if len(labels) < 2:
+            return flags
+
+        domain_label = labels[-2]
+        clean = re.sub(r"[^a-z0-9]", "", domain_label)
+
+        if not clean:
+            return flags
+
+        for brand in POPULAR_BRANDS:
+            if clean == brand:
+                continue
+
+            if brand in clean:
+                flags.append(
+                    f"Brand impersonation indicator ({brand})"
+                )
+                continue
+
+            if abs(len(clean) - len(brand)) <= 2:
+                distance = URLAnalyzer.levenshtein_distance(
+                    clean, brand
+                )
+
+                if 0 < distance <= 2:
+                    flags.append(
+                        f"Typosquatting detected ({domain_label} "
+                        f"resembles {brand})"
+                    )
+
+        return flags
 
     @staticmethod
     def analyze_url(url: str) -> Dict[str, Any]:
-        """Performs check-by-check intelligence on a single URL."""
-        if not url.startswith(("http://", "https://")):
-            # Prepend protocol for parsing if missing
-            parsed = urlparse("http://" + url)
-        else:
-            parsed = urlparse(url)
-
-        domain = parsed.netloc.lower()
-        if ":" in domain:
-            domain = domain.split(":")[0]  # strip port
+        original = (url or "").strip().rstrip(".,);]}>")
 
         flags = []
-        is_suspicious = False
-        
-        # 1. Scheme checks
-        if parsed.scheme == "http":
-            flags.append("Insecure HTTP protocol")
-            is_suspicious = True
+        entropy = 0.0
 
-        # 2. IP address host check
-        ip_pattern = r"^(?:\d{1,3}\.){3}\d{1,3}$"
-        if re.match(ip_pattern, domain):
-            flags.append("IP-based URL host")
-            is_suspicious = True
+        if not original:
+            return {
+                "url": original,
+                "flags": ["Invalid URL"],
+                "entropy": entropy,
+                "is_suspicious": True,
+            }
 
-        # 3. URL shorteners
-        if domain in SHORTENERS:
-            flags.append("URL shortener service used")
-            is_suspicious = True
+        candidate = (
+            original
+            if "://" in original
+            else "http://" + original
+        )
 
-        # 4. Suspicious TLD check
-        tld = domain.split(".")[-1] if "." in domain else ""
-        if tld in SUSPICIOUS_TLDS:
-            flags.append(f"Suspicious TLD (.{tld})")
-            is_suspicious = True
-
-        # 5. Entropy check
-        entropy = URLAnalyzer.calculate_entropy(domain)
-        if entropy > 3.8 and len(domain) > 12:
-            flags.append("High domain name entropy (DGA indicator)")
-            is_suspicious = True
-
-        # 6. Typosquatting / Brand Impersonation check
-        domain_without_tld = ".".join(domain.split(".")[:-1]) if "." in domain else domain
-        
-        # Look for homoglyphs / IDN attacks
         try:
-            punycode = domain.encode("ascii").decode("ascii")
-            is_idn = False
-        except UnicodeEncodeError:
+            parsed = urlparse(candidate)
+
+            if parsed.scheme.lower() not in {"http", "https"}:
+                raise ValueError("Unsupported URL scheme")
+
+            if not parsed.hostname:
+                raise ValueError("Missing hostname")
+
+            raw_host = parsed.hostname.rstrip(".").lower()
+
+            if not raw_host:
+                raise ValueError("Empty hostname")
+
             try:
-                punycode = idna.encode(domain).decode("ascii")
-                is_idn = punycode.startswith("xn--")
-            except Exception:
-                is_idn = True
-                
-        if is_idn:
-            flags.append("IDN Homograph attack indicator (non-ASCII characters)")
-            is_suspicious = True
+                ascii_host = idna.encode(
+                    raw_host
+                ).decode("ascii").lower()
 
-        # Brand check
-        for brand in POPULAR_BRANDS:
-            tokens = re.split(r"[.\-_]", domain_without_tld)
-            for token in tokens:
-                if token == brand:
-                    if domain_without_tld != brand and not domain_without_tld.endswith("." + brand):
-                        flags.append(f"Brand impersonation (referencing '{brand}' outside official domain)")
-                        is_suspicious = True
-                else:
-                    if len(token) >= len(brand) - 1 and len(token) <= len(brand) + 1:
-                        dist = URLAnalyzer.LevenshteinDistance(token, brand)
-                        if 0 < dist <= 2:
-                            flags.append(f"Typosquatting detected ({token} mimicking {brand})")
-                            is_suspicious = True
+            except idna.IDNAError:
+                ascii_host = raw_host
+                flags.append("Invalid IDN hostname")
 
-        # 7. Length check
-        if len(url) > 75:
-            flags.append("Unusually long URL (>75 chars)")
-            is_suspicious = True
+            try:
+                ipaddress.ip_address(raw_host)
+                flags.append("IP-based URL host")
+            except ValueError:
+                pass
+
+            if parsed.scheme.lower() == "http":
+                flags.append("Insecure HTTP protocol")
+
+            if ascii_host in SHORTENERS:
+                flags.append("URL shortener service used")
+
+            labels = ascii_host.split(".")
+
+            tld = labels[-1] if labels else ""
+
+            if tld in SUSPICIOUS_TLDS:
+                flags.append(f"Suspicious TLD (.{tld})")
+
+            domain_label = labels[-2] if len(labels) >= 2 else ""
+
+            entropy = URLAnalyzer.calculate_entropy(domain_label)
+
+            if entropy > 3.8 and len(domain_label) > 12:
+                flags.append(
+                    "High domain name entropy (DGA indicator)"
+                )
+
+            if (
+                raw_host.startswith("xn--")
+                or ".xn--" in raw_host
+                or not raw_host.isascii()
+            ):
+                flags.append(
+                    "IDN homograph indicator "
+                    "(Punycode or non-ASCII hostname)"
+                )
+
+            flags.extend(
+                URLAnalyzer._is_brand_impersonation(labels)
+            )
+
+            if len(original) > 75:
+                flags.append("Unusually long URL")
+
+        except (ValueError, idna.IDNAError, UnicodeError):
+            flags.append("Invalid URL")
+
+        except Exception:
+            flags.append("Invalid URL")
+
+        flags = list(dict.fromkeys(flags))
+
+        strong_flags = [
+            flag for flag in flags
+            if not any(
+                flag.startswith(weak)
+                for weak in URLAnalyzer.WEAK_FLAGS
+            )
+        ]
+
+        weak_flag_count = sum(
+            1 for flag in flags
+            if any(
+                flag.startswith(weak)
+                for weak in URLAnalyzer.WEAK_FLAGS
+            )
+        )
+
+        # is_suspicious = bool(strong_flags or weak_flag_count >= 2)
+        is_suspicious = bool(flags)
 
         return {
-            "url": url,
+            "url": original,
             "flags": flags,
             "entropy": entropy,
-            "is_suspicious": is_suspicious
+            "is_suspicious": is_suspicious,
         }
