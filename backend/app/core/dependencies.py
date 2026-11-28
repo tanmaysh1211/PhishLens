@@ -13,5 +13,9 @@ def get_predictor() -> Predictor:
 def get_llm_analyst() -> LLMAnalyst:
     global llm_analyst
     if llm_analyst is None:
-        llm_analyst = LLMAnalyst()
+        try:
+            llm_analyst = LLMAnalyst()
+        except Exception as exc:
+            logger.exception("LLM analyst initialization failed")
+            raise HTTPException(status_code=503,detail="LLM analysis service is unavailable.") from exc
     return llm_analyst
