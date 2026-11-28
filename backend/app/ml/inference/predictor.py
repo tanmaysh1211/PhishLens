@@ -1,124 +1,490 @@
+
 import os
-import torch
-import pickle
-import numpy as np
 import logging
 from typing import Optional
-from transformers import DistilBertTokenizerFast, DistilBertForSequenceClassification
-from backend.app.ml.classical.pipeline import ClassicalModelWrapper
+
+import joblib
+import numpy as np
+import torch
+
+from transformers import (
+    DistilBertTokenizerFast,
+    DistilBertForSequenceClassification
+)
+
 from backend.app.core.config import settings
+
 
 logger = logging.getLogger("phishing_platform")
 
+
 class Predictor:
-    def __init__(self, 
-                 bert_model_dir: str = "./bert_model",
-                 classical_model_path: str = "./best_model.pkl"):
-        
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """
+    Loads trained DistilBERT and classical ML models independently.
+
+    Supported models:
+        1. Fine-tuned DistilBERT
+        2. Saved classical model (e.g. Calibrated Linear SVM)
+
+    Labels:
+        0 = Ham
+        1 = Spam
+    """
+
+    def __init__(
+        self,
+        bert_model_dir: Optional[str] = None,
+        classical_model_path: Optional[str] = None
+    ):
+
+        # --------------------------------------------------
+        # DEVICE CONFIGURATION
+        # --------------------------------------------------
+
+        self.device = torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+
+        # --------------------------------------------------
+        # MODEL PATHS
+        # --------------------------------------------------
+
+        self.model_dir = bert_model_dir or settings.BERT_MODEL_DIR
+
+        self.classical_model_path = (
+            classical_model_path
+            or os.getenv(
+                "PHISHLENS_CLASSICAL_MODEL_PATH",
+                "best_model.pkl"
+            )
+        )
+
+        # Resolve paths relative to the current working directory.
+        self.model_dir = os.path.abspath(self.model_dir)
+        self.classical_model_path = os.path.abspath(
+            self.classical_model_path
+        )
+
+        # --------------------------------------------------
+        # MODEL INITIALIZATION
+        # --------------------------------------------------
+
         self.tokenizer = None
         self.bert_model = None
         self.classical_model = None
 
-        # 1. Load DistilBERT
+        self.bert_available = False
+        self.classical_available = False
+
+        self.bert_version = "unavailable"
+        self.classical_version = "unavailable"
+
+        self.model_version = "unavailable"
+
+        logger.info("Initializing PhishLens Predictor...")
+        logger.info("Inference device: %s", self.device)
+
+        # Load both models independently.
+        self._load_bert_model()
+        self._load_classical_model()
+
+        # --------------------------------------------------
+        # VALIDATE MODEL AVAILABILITY
+        # --------------------------------------------------
+
+        if not self.bert_available and not self.classical_available:
+
+            message = (
+                "No trained model is available. "
+                "Provide a fine-tuned DistilBERT checkpoint "
+                "or a trained classical model."
+            )
+
+            if settings.REQUIRE_TRAINED_MODEL:
+                raise RuntimeError(message)
+
+            logger.warning(message)
+
+        elif self.bert_available and self.classical_available:
+
+            self.model_version = (
+                f"DistilBERT:{self.bert_version} | "
+                f"Classical:{self.classical_version}"
+            )
+
+        elif self.bert_available:
+
+            self.model_version = f"DistilBERT:{self.bert_version}"
+
+        else:
+
+            self.model_version = (
+                f"Classical:{self.classical_version}"
+            )
+
+        logger.info(
+            "Predictor initialization completed. "
+            "DistilBERT available: %s | Classical available: %s",
+            self.bert_available,
+            self.classical_available
+        )
+
+    # ======================================================
+    # DISTILBERT MODEL LOADING
+    # ======================================================
+
+    def _load_bert_model(self):
+
+        if not os.path.isdir(self.model_dir):
+
+            logger.warning(
+                "DistilBERT checkpoint not found at: %s",
+                self.model_dir
+            )
+
+            return
+
         try:
-            if os.path.exists(bert_model_dir):
-                self.tokenizer = DistilBertTokenizerFast.from_pretrained(bert_model_dir)
-                self.bert_model = DistilBertForSequenceClassification.from_pretrained(bert_model_dir)
-                logger.info(f"Loaded fine-tuned DistilBERT model from {bert_model_dir}")
-            else:
-                logger.warning(f"Fine-tuned DistilBERT not found at {bert_model_dir}. Loading default 'distilbert-base-uncased' as fallback...")
-                self.tokenizer = DistilBertTokenizerFast.from_pretrained("distilbert-base-uncased")
-                self.bert_model = DistilBertForSequenceClassification.from_pretrained("distilbert-base-uncased", num_labels=2)
-            
+
+            self.tokenizer = (
+                DistilBertTokenizerFast.from_pretrained(
+                    self.model_dir,
+                    local_files_only=True
+                )
+            )
+
+            self.bert_model = (
+                DistilBertForSequenceClassification.from_pretrained(
+                    self.model_dir,
+                    local_files_only=True
+                )
+            )
+
+            if self.bert_model.config.num_labels != 2:
+
+                raise RuntimeError(
+                    "Expected a binary DistilBERT checkpoint "
+                    "with exactly two labels."
+                )
+
             self.bert_model.to(self.device)
             self.bert_model.eval()
-        except Exception as e:
-            logger.error(f"Failed to load DistilBERT model: {e}")
 
-        # 2. Load Classical Model (optional fallback)
+            self.bert_available = True
+
+            self.bert_version = os.path.basename(
+                os.path.abspath(self.model_dir)
+            )
+
+            logger.info(
+                "Loaded fine-tuned DistilBERT checkpoint from %s",
+                self.model_dir
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Unable to load DistilBERT checkpoint."
+            )
+
+            raise
+
+    # ======================================================
+    # CLASSICAL MODEL LOADING
+    # ======================================================
+
+    def _load_classical_model(self):
+
+        if not os.path.isfile(self.classical_model_path):
+
+            logger.warning(
+                "Classical model not found at: %s",
+                self.classical_model_path
+            )
+
+            return
+
         try:
-            if os.path.exists(classical_model_path):
-                with open(classical_model_path, "rb") as f:
-                    self.classical_model = pickle.load(f)
-                logger.info(f"Loaded classical model wrapper from {classical_model_path}")
-            else:
-                logger.info(f"Classical model not found at {classical_model_path}. It will be trained during benchmark.")
-        except Exception as e:
-            logger.error(f"Failed to load classical model: {e}")
+
+            self.classical_model = joblib.load(
+                self.classical_model_path
+            )
+
+            # Validate the expected prediction interface.
+            if not callable(
+                getattr(self.classical_model, "predict", None)
+            ):
+
+                raise RuntimeError(
+                    "Loaded classical model does not implement predict()."
+                )
+
+            if not callable(
+                getattr(self.classical_model, "predict_proba", None)
+            ):
+
+                raise RuntimeError(
+                    "Loaded classical model does not implement predict_proba()."
+                )
+
+            self.classical_available = True
+
+            self.classical_version = os.path.basename(
+                self.classical_model_path
+            )
+
+            logger.info(
+                "Loaded classical model from %s",
+                self.classical_model_path
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Unable to load classical model."
+            )
+
+            raise
+
+    # ======================================================
+    # DISTILBERT PREDICTION
+    # ======================================================
 
     def predict_bert(self, text: str) -> np.ndarray:
-        """Returns [prob_ham, prob_spam] from DistilBERT."""
-        if not self.bert_model or not self.tokenizer:
-            return np.array([0.5, 0.5])
-        
+        """
+        Returns:
+            [P(ham), P(spam)]
+        """
+
+        if not isinstance(text, str) or not text.strip():
+
+            raise ValueError(
+                "Input text must be a non-empty string."
+            )
+
+        if not self.bert_available:
+
+            raise RuntimeError(
+                "Fine-tuned DistilBERT model is unavailable."
+            )
+
         enc = self.tokenizer(
-            text, return_tensors="pt", truncation=True,
-            padding=True, max_length=128
+            text,
+            return_tensors="pt",
+            truncation=True,
+            padding=True,
+            max_length=128
         )
-        enc = {k: v.to(self.device) for k, v in enc.items()}
-        
-        with torch.no_grad():
+
+        enc = {
+            key: value.to(self.device)
+            for key, value in enc.items()
+        }
+
+        with torch.inference_mode():
+
             logits = self.bert_model(**enc).logits
-            probs = torch.softmax(logits, dim=-1).cpu().numpy()[0]
+
+            probs = torch.softmax(
+                logits,
+                dim=-1
+            ).cpu().numpy()[0]
+
         return probs
 
-    def predict_classical(self, text: str) -> Optional[np.ndarray]:
-        """Returns [prob_ham, prob_spam] from best classical model if available."""
-        if not self.classical_model:
-            return None
-        try:
-            probs = self.classical_model.predict_proba([text])[0]
-            return probs
-        except Exception as e:
-            logger.error(f"Classical prediction failed: {e}")
-            return None
+    # ======================================================
+    # CLASSICAL MODEL PREDICTION
+    # ======================================================
 
-    def get_token_importance(self, text: str) -> list[dict]:
+    def predict_classical(self, text: str) -> np.ndarray:
         """
-        Calculates gradient attribution per token for explainability.
-        Higher score = token is more indicative of the positive class (Spam/Phishing).
+        Returns:
+            [P(ham), P(spam)]
+
+        Uses the preprocessing and feature extraction
+        stored inside the trained ClassicalModelWrapper.
         """
-        if not self.bert_model or not self.tokenizer:
+
+        if not isinstance(text, str) or not text.strip():
+
+            raise ValueError(
+                "Input text must be a non-empty string."
+            )
+
+        if not self.classical_available:
+
+            raise RuntimeError(
+                "Trained classical model is unavailable."
+            )
+
+        probabilities = self.classical_model.predict_proba(
+            [text]
+        )
+
+        probabilities = np.asarray(
+            probabilities,
+            dtype=np.float64
+        )
+
+        if probabilities.shape != (1, 2):
+
+            raise RuntimeError(
+                "Expected binary classification probabilities "
+                "with shape (1, 2). Received: "
+                f"{probabilities.shape}"
+            )
+
+        return probabilities[0]
+
+    # ======================================================
+    # GENERIC PREDICTION INTERFACE
+    # ======================================================
+
+    def predict(
+        self,
+        text: str,
+        model: str = "bert"
+    ) -> np.ndarray:
+        """
+        Selects a specific model for prediction.
+
+        model="bert"      -> DistilBERT
+        model="classical" -> Classical model
+
+        No silent model fallback is performed.
+        """
+
+        if model == "bert":
+
+            return self.predict_bert(text)
+
+        elif model == "classical":
+
+            return self.predict_classical(text)
+
+        else:
+
+            raise ValueError(
+                "Invalid model selection. "
+                "Choose 'bert' or 'classical'."
+            )
+
+    # ======================================================
+    # DISTILBERT TOKEN IMPORTANCE
+    # ======================================================
+
+    def get_token_importance(
+        self,
+        text: str,
+        top_k: int = 30
+    ) -> list[dict]:
+        """
+        Gradient x input attribution proxy.
+
+        This is NOT Integrated Gradients.
+        Positive scores support class 1 (spam).
+        Negative scores oppose class 1.
+        """
+
+        if not isinstance(text, str) or not text.strip():
+
+            raise ValueError(
+                "Input text must be a non-empty string."
+            )
+
+        if top_k <= 0:
+
+            raise ValueError(
+                "top_k must be greater than zero."
+            )
+
+        if not self.bert_available:
+
             return []
 
+        self.bert_model.eval()
+
         enc = self.tokenizer(
-            text, return_tensors="pt", truncation=True,
-            padding=True, max_length=128
+            text,
+            return_tensors="pt",
+            truncation=True,
+            padding=True,
+            max_length=128
         )
-        enc = {k: v.to(self.device) for k, v in enc.items()}
-        input_ids = enc["input_ids"][0]
-        tokens = self.tokenizer.convert_ids_to_tokens(input_ids)
 
-        # Clear gradients
-        self.bert_model.zero_grad()
-        
-        # Get embedding inputs
-        embeddings = self.bert_model.distilbert.embeddings(enc["input_ids"])
-        embeddings.retain_grad()
+        enc = {
+            key: value.to(self.device)
+            for key, value in enc.items()
+        }
 
-        # Run forward pass using inputs_embeds
-        logits = self.bert_model(
-            inputs_embeds=embeddings,
-            attention_mask=enc["attention_mask"]
-        ).logits
-        
-        # We calculate gradient with respect to class 1 (Spam/Phishing)
-        spam_score = logits[0, 1]
-        spam_score.backward()
+        input_ids = enc["input_ids"]
 
-        # Gradient × Embedding norm to get an attribution proxy per token
-        grad_norms = embeddings.grad[0].norm(dim=-1).detach().cpu().numpy()
-        total_grad = grad_norms.sum() + 1e-9
-        
-        results = []
-        for t, g in zip(tokens, grad_norms):
-            # Skip special tokens
-            if t not in ("[CLS]", "[SEP]", "[PAD]"):
-                results.append({
-                    "token": t,
-                    "score": float(g / total_grad)
+        tokens = self.tokenizer.convert_ids_to_tokens(
+            input_ids[0]
+        )
+
+        # Obtain input embeddings.
+        embeddings = (
+            self.bert_model
+            .distilbert
+            .embeddings(input_ids)
+            .detach()
+        )
+
+        embeddings.requires_grad_(True)
+
+        self.bert_model.zero_grad(set_to_none=True)
+
+        # Enable gradients for attribution.
+        with torch.enable_grad():
+
+            logits = self.bert_model(
+                inputs_embeds=embeddings,
+                attention_mask=enc["attention_mask"]
+            ).logits
+
+            # Class 1 represents spam.
+            target_score = logits[0, 1]
+
+            target_score.backward()
+
+            grads = embeddings.grad
+
+            attribution = (
+                grads * embeddings
+            ).sum(dim=-1)[0].detach().cpu().numpy()
+
+        attention_mask = (
+            enc["attention_mask"][0]
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+        special_tokens = {
+            self.tokenizer.cls_token,
+            self.tokenizer.sep_token,
+            self.tokenizer.pad_token,
+            self.tokenizer.unk_token
+        }
+
+        result = []
+
+        for token, score, mask in zip(
+            tokens,
+            attribution,
+            attention_mask
+        ):
+
+            if mask and token not in special_tokens:
+
+                result.append({
+                    "token": token,
+                    "score": float(score)
                 })
-        
-        # Sort by importance
-        return sorted(results, key=lambda x: -x["score"])
+
+        return sorted(
+            result,
+            key=lambda item: abs(item["score"]),
+            reverse=True
+        )[:top_k]
