@@ -55,7 +55,8 @@ enterprise-genai-phishing-platform/
 
 ### 1. Hybrid Machine Learning & AI
 
-- **DistilBERT (Transformers)**: Fine-tuned deep learning sequence classification (achieving **99.28% accuracy / 97.26% F1 score** on CPU).
+- - **DistilBERT (Transformers)**: Fine-tuned transformer-based sequence classifier achieving **99.03% test accuracy,95.94% test F1-score, and 99.74% test ROC-AUC**
+  on the held-out SMS Spam Collection dataset.
 - **Explainable AI (XAI)**: Integrated Gradients calculation highlighting which specific words influenced the transformer model's prediction.
 - **Classical ML Ensembles**: Logistic Regression, SVM, Random Forest, and XGBoost wrappers for statistical keyword matching.
 
