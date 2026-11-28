@@ -58,7 +58,7 @@ enterprise-genai-phishing-platform/
 - **DistilBERT (Transformers)**: Fine-tuned transformer-based sequence classifier achieving **99.03% test accuracy,95.94% test F1-score, and 99.74% test ROC-AUC**
   on the held-out SMS Spam Collection dataset.
 - **Explainable AI (XAI)**: Implemented gradient-times-input token attribution to provide approximate insights into which tokens influence the model's prediction.
-- **Classical ML Ensembles**: Logistic Regression, SVM, Random Forest, and XGBoost wrappers for statistical keyword matching.
+- **Classical ML Models**: Logistic Regression, SVM,Random Forest, and XGBoost for comparative spam classification and performance benchmarking.
 
 ### 2. Heuristics & Scoring Engine
 
