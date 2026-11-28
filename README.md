@@ -64,8 +64,7 @@ enterprise-genai-phishing-platform/
 
 - **12 Core Rules**: Analyzes urgencies, credential harvesting cues, prize lures, false invoices, and call-to-action prompts.
 - **Dynamic Scorer**: Re-allocates weights dynamically when specific features (like URLs) are not applicable (e.g. plain text scans), preventing under-scoring.
-- **AI-Confidence Floor**: Ensures highly confident transformer classifications (>=85%) are prioritized as High Phishing Risk even if rules aren't triggered.
-
+  
 ### 3. URL Scanning
 
 - **Domain Checkers**: Typosquatting detection using Levenshtein distance matching against popular brand domains.
