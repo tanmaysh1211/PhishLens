@@ -1,11 +1,13 @@
 import time
 import logging
-from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
+import itertools
+import math
+from datetime import datetime, timezone
 from typing import List, Optional
-
+from fastapi import (APIRouter,Depends,HTTPException,UploadFile,File,status)
 from backend.app.schemas.analysis import AnalysisRequest, AnalysisResponse
 from backend.app.core.dependencies import get_predictor, get_llm_analyst
+from backend.app.core.config import settings
 from backend.app.services.email_parser import EmailParser
 from backend.app.services.url_analyzer import URLAnalyzer
 from backend.app.services.threat_scorer import ThreatScorer
@@ -14,7 +16,16 @@ from backend.app.rules.engine import RuleEngine
 
 logger = logging.getLogger("phishing_platform")
 router = APIRouter()
+_scan_ids = itertools.count(1)
+ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg"}
+MAX_ANALYZED_URLS = 10
 
+async def _read_limited(file: UploadFile,max_bytes: int) -> bytes:
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413,detail="Uploaded file exceeds the configured size limit.")
+    return data
+    
 async def run_pipeline_and_save(
     text_content: str,
     raw_eml: Optional[str],
@@ -27,150 +38,249 @@ async def run_pipeline_and_save(
     headers: dict,
     predictor,
     llm_analyst
-) -> dict:
-    """Helper that runs threat scoring, OCR or email text analysis, and queries the LLM."""
-    t0 = time.time()
+):
 
-    # 1. Parse/Analyze URLs
-    url_findings_list = []
-    for url in urls[:5]:  # Analyze up to 5 URLs to keep it fast
-        analysis_res = URLAnalyzer.analyze_url(url)
-        url_findings_list.append(analysis_res)
+    t0 = time.perf_counter()
 
-    # 2. Compile Parsed Data for Rules Engine
+    # Apply the same URL limit to both URL analysis and rule evaluation.
+    analyzed_urls = (urls or [])[:MAX_ANALYZED_URLS]
+
+    url_findings = [
+        URLAnalyzer.analyze_url(url)
+        for url in analyzed_urls
+    ]
+
     email_data = {
         "body": text_content,
         "subject": subject,
-        "urls": urls,
+        "urls": analyzed_urls,
         "attachments": attachments,
         "sender": sender,
-        "reply_to": reply_to
+        "reply_to": reply_to,
     }
+
     triggered_rules = RuleEngine.evaluate_rules(email_data)
 
-    # 3. Predict probabilities using ML models
-    bert_context = f"Subject: {subject}\n\n{text_content}" if subject else text_content
-    probs = predictor.predict_bert(bert_context)
-    spam_prob = float(probs[1]) * 100.0  # Percentage
-
-    # 4. Composite Risk Score
-    scoring_result = ThreatScorer.compute_risk_score(
-        bert_spam_prob=spam_prob,
-        rules=triggered_rules,
-        url_findings=url_findings_list
+    model_input = (
+        f"Subject: {subject}\n\n{text_content}"
+        if subject
+        else text_content
     )
-    
-    risk_score = scoring_result["risk_score"]
-    verdict = scoring_result["verdict"]
 
-    # 5. GenAI Explanation Report
-    llm_report_dict = await llm_analyst.analyze_threat(
-        verdict=verdict,
-        risk_score=risk_score,
-        rules=[r.model_dump() for r in triggered_rules],
-        urls=url_findings_list,
-        headers={},
+    # Run trained model inference.
+    try:
+        probabilities = predictor.predict_bert(model_input)
+
+        if probabilities is None or len(probabilities) != 2:
+            raise ValueError(
+                "Model must return exactly two probabilities: ham and spam."
+            )
+
+        ham_probability = float(probabilities[0])
+        spam_probability = float(probabilities[1])
+
+        if not (
+            math.isfinite(ham_probability)
+            and math.isfinite(spam_probability)
+        ):
+            raise ValueError(
+                "Model returned non-finite probabilities."
+            )
+
+        if not (
+            0.0 <= ham_probability <= 1.0
+            and 0.0 <= spam_probability <= 1.0
+        ):
+            raise ValueError(
+                "Model probabilities must be between 0 and 1."
+            )
+
+    except Exception as exc:
+        logger.exception("Model inference unavailable")
+
+        raise HTTPException(
+            status_code=503,
+            detail="Trained phishing model is unavailable."
+        ) from exc
+
+    # Convert probability (0-1) into percentage (0-100).
+    spam_score = spam_probability * 100.0
+
+    # Calculate heuristic composite risk index.
+    score = ThreatScorer.compute_risk_score(
+        spam_score,
+        triggered_rules,
+        url_findings
+    )
+
+    # Token attribution is supplementary.
+    # Failure here should not prevent the main analysis.
+    try:
+        token_attributions = predictor.get_token_importance(
+            model_input,
+            top_k=30
+        )
+    except Exception:
+        logger.exception("Token attribution generation failed")
+        token_attributions = []
+
+    # Generate natural-language security explanation.
+    llm_report = await llm_analyst.analyze_threat(
+        verdict=score["verdict"],
+        risk_score=score["risk_score"],
+        rules=[
+            rule.model_dump()
+            for rule in triggered_rules
+        ],
+        urls=url_findings,
+        headers=headers,
         email_text=text_content
     )
 
-    processing_time = time.time() - t0
+    processing_time = time.perf_counter() - t0
 
-    # 6. Return response dictionary directly (Stateless)
     return {
-        "id": 1,
+        "id": next(_scan_ids),
         "text": text_content,
         "raw_eml": raw_eml,
-        "prediction_label": verdict,
-        "risk_score": risk_score,
-        "model_version": "DistilBERT-v1 + Classical Ensemble",
+        "prediction_label": score["verdict"],
+        "risk_score": score["risk_score"],
+        "model_version": (
+            f"DistilBERT:{predictor.model_version}"
+            " + heuristic-rules + URL-heuristics"
+        ),
         "processing_time": processing_time,
-        "created_at": datetime.now(),
+        "created_at": datetime.now(timezone.utc),
         "rules_triggered": triggered_rules,
-        "url_findings": url_findings_list,
-        "llm_report": llm_report_dict
+        "url_findings": url_findings,
+        "token_attributions": token_attributions,
+        "llm_report": llm_report,
     }
 
 
-@router.post("/email", response_model=AnalysisResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/email",
+    response_model=AnalysisResponse,
+    status_code=status.HTTP_201_CREATED
+)
 async def analyze_email_json(
     request: AnalysisRequest,
-    predictor = Depends(get_predictor),
-    llm_analyst = Depends(get_llm_analyst)
+    predictor=Depends(get_predictor),
+    llm_analyst=Depends(get_llm_analyst)
 ):
-    """Analyzes raw email/text submitted in a JSON payload."""
+
     parsed = EmailParser.parse_raw_text(request.text)
-    
-    # Run pipeline
+
     return await run_pipeline_and_save(
-        text_content=parsed["body"],
-        raw_eml=request.raw_eml,
-        is_eml=parsed["is_eml"],
-        sender=parsed["sender"],
-        reply_to=parsed["reply_to"],
-        subject=parsed["subject"],
-        urls=parsed["urls"],
-        attachments=parsed["attachments"],
-        headers=parsed["headers"],
-        predictor=predictor,
-        llm_analyst=llm_analyst
+        parsed["body"],
+        request.raw_eml,
+        parsed["is_eml"],
+        parsed["sender"],
+        parsed["reply_to"],
+        parsed["subject"],
+        parsed["urls"],
+        parsed["attachments"],
+        parsed["headers"],
+        predictor,
+        llm_analyst
     )
 
 
-@router.post("/email/upload", response_model=AnalysisResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/email/upload",
+    response_model=AnalysisResponse,
+    status_code=status.HTTP_201_CREATED
+)
 async def analyze_email_upload(
     file: UploadFile = File(...),
-    predictor = Depends(get_predictor),
-    llm_analyst = Depends(get_llm_analyst)
+    predictor=Depends(get_predictor),
+    llm_analyst=Depends(get_llm_analyst)
 ):
-    """Analyzes an uploaded .eml file."""
-    content_bytes = await file.read()
-    content_str = content_bytes.decode(errors="ignore")
-    
-    parsed = EmailParser.parse_eml(content_str)
-    
+
+    if not file.filename or not file.filename.lower().endswith(".eml"):
+        raise HTTPException(
+            status_code=415,
+            detail="Only .eml files are accepted."
+        )
+
+    content = await _read_limited(
+        file,
+        settings.MAX_UPLOAD_BYTES
+    )
+
+    try:
+        content_str = content.decode(
+            "utf-8",
+            errors="replace"
+        )
+
+        parsed = EmailParser.parse_eml(content_str)
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to parse the uploaded EML file."
+        ) from exc
+
     return await run_pipeline_and_save(
-        text_content=parsed["body"],
-        raw_eml=content_str,
-        is_eml=True,
-        sender=parsed["sender"],
-        reply_to=parsed["reply_to"],
-        subject=parsed["subject"],
-        urls=parsed["urls"],
-        attachments=parsed["attachments"],
-        headers=parsed["headers"],
-        predictor=predictor,
-        llm_analyst=llm_analyst
+        parsed["body"],
+        content_str,
+        True,
+        parsed["sender"],
+        parsed["reply_to"],
+        parsed["subject"],
+        parsed["urls"],
+        parsed["attachments"],
+        parsed["headers"],
+        predictor,
+        llm_analyst
     )
 
 
-@router.post("/screenshot", response_model=AnalysisResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/screenshot",
+    response_model=AnalysisResponse,
+    status_code=status.HTTP_201_CREATED
+)
 async def analyze_screenshot(
     file: UploadFile = File(...),
-    predictor = Depends(get_predictor),
-    llm_analyst = Depends(get_llm_analyst)
+    predictor=Depends(get_predictor),
+    llm_analyst=Depends(get_llm_analyst)
 ):
-    """Extracts text from screenshot upload using Tesseract OCR and performs phishing analysis."""
-    image_bytes = await file.read()
-    extracted_text = OCRService.extract_text_from_bytes(image_bytes)
-    
-    if not extracted_text or extracted_text.startswith("[OCR"):
+
+    if file.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to perform OCR extraction: {extracted_text}"
+            status_code=415,
+            detail="Only PNG and JPEG images are accepted."
         )
-        
-    parsed = EmailParser.parse_raw_text(extracted_text)
-    
+
+    image_bytes = await _read_limited(
+        file,
+        settings.MAX_UPLOAD_BYTES
+    )
+
+    extracted = OCRService.extract_text_from_bytes(
+        image_bytes
+    )
+
+    if not extracted or extracted.startswith("[OCR Error"):
+        raise HTTPException(
+            status_code=400,
+            detail=extracted or "No text extracted."
+        )
+
+    parsed = EmailParser.parse_raw_text(extracted)
+
     return await run_pipeline_and_save(
-        text_content=parsed["body"],
-        raw_eml=f"[Extracted via OCR]\n{extracted_text}",
-        is_eml=False,
-        sender=parsed["sender"],
-        reply_to=parsed["reply_to"],
-        subject=parsed["subject"],
-        urls=parsed["urls"],
-        attachments=[],
-        headers=parsed.get("headers", {}),
-        predictor=predictor,
-        llm_analyst=llm_analyst
+        parsed["body"],
+        f"[Extracted via OCR]\n{extracted}",
+        False,
+        parsed["sender"],
+        parsed["reply_to"],
+        parsed["subject"],
+        parsed["urls"],
+        [],
+        parsed["headers"],
+        predictor,
+        llm_analyst
     )
