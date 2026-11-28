@@ -2,58 +2,42 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-
 from backend.app.core.config import settings
 from backend.app.api.endpoints.analysis import router as analysis_router
+from backend.app.core.dependencies import predictor
 
-# Setup Logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler()]
-)
+logging.basicConfig(level=logging.INFO,format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("phishing_platform")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup actions
-    logger.info("Initializing PhishLens backend...")
+    logger.info("Starting %s", settings.PROJECT_NAME)
     yield
-    # Shutdown actions
-    logger.info("Shutting down PhishLens backend...")
+    logger.info("Stopping %s", settings.PROJECT_NAME)
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    description="PhishLens: Explainable Multimodal Phishing Intelligence and Threat Auditing System using DistilBERT",
-    version="1.0.0",
-    lifespan=lifespan
-)
 
-# Set up CORS
+app = FastAPI(title=settings.PROJECT_NAME,description="PhishLens phishing screening API",version="1.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Adjust for production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization"],
 )
-
-# Register routes
 app.include_router(analysis_router, prefix=f"{settings.API_V1_STR}/analyze", tags=["analysis"])
+
 
 @app.get("/", tags=["health"])
 def root_route():
-    return {
-        "message": f"Welcome to the {settings.PROJECT_NAME}",
-        "docs_url": "/docs",
-        "status": "active"
-    }
+    return {"message": f"Welcome to {settings.PROJECT_NAME}", "docs_url": "/docs", "status": "active"}
 
-# Health check route for Streamlit connection checks
+
 @app.get(f"{settings.API_V1_STR}/health", tags=["health"])
 def health_check():
     return {"status": "healthy"}
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("backend.app.main:app", host="0.0.0.0", port=8000, reload=True)
+
+@app.get(f"{settings.API_V1_STR}/ready", tags=["health"])
+def readiness_check():
+    from backend.app.core.dependencies import predictor
+    return {"status": "ready" if predictor is not None else "not_initialized"}
